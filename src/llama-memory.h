@@ -156,6 +156,10 @@ struct llama_memory_i {
 
     virtual void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const = 0;
     virtual void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) = 0;
+    virtual ggml_tensor * get_turbo_rot_forward() const { return nullptr; }
+    virtual ggml_tensor * get_turbo_rot_inverse() const { return nullptr; }
+    virtual ggml_tensor * get_turbo_innerq_scale_inv() const { return nullptr; }
+
 };
 
 using llama_memory_ptr = std::unique_ptr<llama_memory_i>;

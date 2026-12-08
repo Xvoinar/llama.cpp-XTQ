@@ -29,6 +29,10 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
     list (APPEND GGML_CPU_SOURCES
         ggml-cpu/ggml-cpu.c
         ggml-cpu/ggml-cpu.cpp
+        ggml-cpu/xtq1_75.cpp
+        ggml-cpu/xtq1_75.h
+        ggml-cpu/xtq1_75_n26.cpp
+        ggml-cpu/xtq1_75_n26.h
         ggml-cpu/repack.cpp
         ggml-cpu/repack.h
         ggml-cpu/hbm.cpp

@@ -24,6 +24,7 @@
 
 #include "ggml.h"
 #include "ggml-cpp.h"
+#include "ggml-xtq.h"
 
 #include <algorithm>
 #include <cassert>
@@ -1466,7 +1467,11 @@ static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode s
 
 struct llama_model::impl {
     impl() = default;
-    ~impl() = default;
+    ~impl() {
+        for (const void * key : xtq_registered) {
+            ggml_xtq_unregister(key);
+        }
+    }
 
     uint64_t n_elements = 0;
 
@@ -1486,6 +1491,8 @@ struct llama_model::impl {
 
     // contexts where the model tensors metadata is stored as well as the corresponding buffers:
     std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
+
+    std::vector<const void *> xtq_registered;
 
     buft_list_t cpu_buft_list;
     std::map<ggml_backend_dev_t, buft_list_t> gpu_buft_list;
@@ -1857,6 +1864,23 @@ void llama_model_base::load_prec_policy(llama_model_loader & ml) {
     prec_policy.load(ml, *this);
 }
 
+static int64_t xtq_scale_tensor_count(const llama_model_loader & ml) {
+    int64_t n = 0;
+
+    for (const auto & entry : ml.weights_map) {
+        const std::string & name = entry.first;
+        if (name.size() <= 8) {
+            continue;
+        }
+        const std::string tail = name.substr(name.size() - 8);
+        if (tail == ".xtq_suh" || tail == ".xtq_svh") {
+            n++;
+        }
+    }
+
+    return n;
+}
+
 bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const auto & split_mode   = params.split_mode;
     const bool use_mlock      = params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
@@ -2006,6 +2030,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
         post_arch_tensors(ml);
     }
+
+    ml.n_created += (int) xtq_scale_tensor_count(ml);
 
     ml.done_getting_tensors();
 
@@ -2188,7 +2214,192 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_tensors_hadamard();
 
+    load_xtq_scales(ml);
+
     return true;
+}
+
+void llama_model_base::load_xtq_scales(llama_model_loader & ml) {
+    struct xtq_pair {
+        std::string name;
+        ggml_tensor * base = nullptr;
+        const llama_model_loader::llama_tensor_weight * meta_suh = nullptr;
+        const llama_model_loader::llama_tensor_weight * meta_svh = nullptr;
+        ggml_backend_buffer_type_t buft = nullptr;
+        ggml_tensor * suh = nullptr;
+        ggml_tensor * svh = nullptr;
+    };
+
+    static const size_t suffix_len = 8;
+
+    auto scale_suffix = [](const std::string & name) -> int {
+        if (name.size() <= suffix_len) {
+            return -1;
+        }
+        const std::string tail = name.substr(name.size() - suffix_len);
+        if (tail == ".xtq_suh") {
+            return 0;
+        }
+        if (tail == ".xtq_svh") {
+            return 1;
+        }
+        return -1;
+    };
+
+    std::vector<xtq_pair> pairs;
+
+    for (const auto & entry : ml.weights_map) {
+        if (scale_suffix(entry.first) < 0) {
+            continue;
+        }
+
+        const std::string base_name = entry.first.substr(0, entry.first.size() - suffix_len);
+
+        const ggml_tensor * base = get_tensor(base_name.c_str());
+        if (base == nullptr) {
+            throw std::runtime_error(format("XTQ scale '%s' has no base weight", entry.first.c_str()));
+        }
+        if (base->type != GGML_TYPE_XTQ1_75 && base->type != GGML_TYPE_XTQ1_75_N26) {
+            throw std::runtime_error(format("XTQ scale '%s' is attached to a %s weight", entry.first.c_str(), ggml_type_name(base->type)));
+        }
+        if (base->buffer == nullptr || base->data == nullptr) {
+            throw std::runtime_error(format("XTQ weight '%s' has no backend buffer", base_name.c_str()));
+        }
+
+        bool found = false;
+        for (const xtq_pair & p : pairs) {
+            if (p.name == base_name) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            xtq_pair p;
+            p.name = base_name;
+            p.base = const_cast<ggml_tensor *>(base);
+            p.buft = ggml_backend_buffer_get_type(base->buffer);
+            pairs.push_back(std::move(p));
+        }
+    }
+
+    if (pairs.empty()) {
+        return;
+    }
+
+    for (const auto & entry : ml.weights_map) {
+        const int suffix = scale_suffix(entry.first);
+        if (suffix < 0) {
+            continue;
+        }
+
+        const std::string base_name = entry.first.substr(0, entry.first.size() - suffix_len);
+        for (xtq_pair & p : pairs) {
+            if (p.name != base_name) {
+                continue;
+            }
+            if (suffix == 0) {
+                p.meta_suh = &entry.second;
+            } else {
+                p.meta_svh = &entry.second;
+            }
+        }
+    }
+
+    for (const xtq_pair & p : pairs) {
+        if (p.meta_suh == nullptr || p.meta_svh == nullptr) {
+            throw std::runtime_error(format("XTQ weight '%s' is missing its .xtq_suh/.xtq_svh pair", p.name.c_str()));
+        }
+        if (p.meta_suh->tensor->ne[0] != p.base->ne[1] || p.meta_suh->tensor->type != GGML_TYPE_F16) {
+            throw std::runtime_error(format("XTQ '%s.xtq_suh' has the wrong shape or type", p.name.c_str()));
+        }
+        if (p.meta_svh->tensor->ne[0] != p.base->ne[0] || p.meta_svh->tensor->type != GGML_TYPE_F16) {
+            throw std::runtime_error(format("XTQ '%s.xtq_svh' has the wrong shape or type", p.name.c_str()));
+        }
+    }
+
+    int64_t n_xtq_weights = 0;
+    for (const auto & entry : ml.weights_map) {
+        if (entry.second.tensor->type == GGML_TYPE_XTQ1_75 || entry.second.tensor->type == GGML_TYPE_XTQ1_75_N26) {
+            n_xtq_weights++;
+        }
+    }
+    if (n_xtq_weights != (int64_t) pairs.size()) {
+        throw std::runtime_error(format("%lld XTQ1_75 weight(s) but %zu scale pair(s)", (long long) n_xtq_weights, pairs.size()));
+    }
+
+    struct xtq_group {
+        ggml_backend_buffer_type_t buft;
+        std::vector<xtq_pair *> pairs;
+        ggml_context_ptr ctx;
+    };
+
+    std::vector<xtq_group> groups;
+    for (xtq_pair & p : pairs) {
+        size_t gi = 0;
+        while (gi < groups.size() && groups[gi].buft != p.buft) {
+            gi++;
+        }
+        if (gi == groups.size()) {
+            groups.push_back({ p.buft, {}, nullptr });
+        }
+        groups[gi].pairs.push_back(&p);
+    }
+
+    size_t total = 0;
+
+    for (xtq_group & g : groups) {
+        ggml_init_params params = {
+            ggml_tensor_overhead() * 3 * g.pairs.size(),
+            NULL,
+            true,
+        };
+
+        g.ctx.reset(ggml_init(params));
+        if (!g.ctx) {
+            throw std::runtime_error("failed to create XTQ scale context");
+        }
+
+        for (xtq_pair * p : g.pairs) {
+            p->suh = ggml_new_tensor_1d(g.ctx.get(), GGML_TYPE_F16, p->base->ne[1]);
+            p->svh = ggml_new_tensor_1d(g.ctx.get(), GGML_TYPE_F16, p->base->ne[0]);
+            ggml_set_name(p->suh, (p->name + ".xtq_suh").c_str());
+            ggml_set_name(p->svh, (p->name + ".xtq_svh").c_str());
+        }
+
+        std::vector<ggml_backend_buffer_ptr> buffers;
+        ggml_backend_buffer_ptr buffer { ggml_backend_alloc_ctx_tensors_from_buft(g.ctx.get(), g.buft) };
+        if (!buffer) {
+            throw std::runtime_error(format("unable to allocate XTQ scales on %s", ggml_backend_buft_name(g.buft)));
+        }
+        ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        total += ggml_backend_buffer_get_size(buffer.get());
+        buffers.emplace_back(std::move(buffer));
+        pimpl->ctxs_bufs.emplace_back(std::move(g.ctx), std::move(buffers));
+
+        for (xtq_pair * p : g.pairs) {
+            for (ggml_tensor * dst_t : { p->suh, p->svh }) {
+                const auto * w = ml.get_weight(ggml_get_name(dst_t));
+                if (w == nullptr) {
+                    throw std::runtime_error(format("XTQ scale '%s' is missing", ggml_get_name(dst_t)));
+                }
+                if (ggml_nbytes(w->tensor) != ggml_nbytes(dst_t)) {
+                    throw std::runtime_error(format("XTQ scale '%s' byte count mismatch", ggml_get_name(dst_t)));
+                }
+
+                std::vector<uint8_t> data(ggml_nbytes(dst_t));
+                const auto & file = ml.files.at(w->idx);
+                file->seek(w->offs, SEEK_SET);
+                file->read_raw(data.data(), data.size());
+                ggml_backend_tensor_set(dst_t, data.data(), 0, data.size());
+            }
+
+            ggml_xtq_register(p->base->data, p->suh->data, p->svh->data, p->base->ne[1], p->base->ne[0]);
+            pimpl->xtq_registered.push_back(p->base->data);
+        }
+    }
+
+    LLAMA_LOG_INFO("%s: loaded %zu XTQ1_75 weight(s) with scales (%.2f KiB on %zu device(s))\n",
+            __func__, pairs.size(), total / 1024.0, groups.size());
 }
 
 // read and check the prism.hadamard metadata, and record the folded weights (load_tensors_hadamard makes the tensors)

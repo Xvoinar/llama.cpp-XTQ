@@ -198,7 +198,10 @@ add_library(ggml-base
             ggml-opt.cpp
             ggml-threading.cpp
             ggml-threading.h
+            ggml-xtq.cpp
+            ../include/ggml-xtq.h
             ggml-quants.c
+            ggml-turbo-quant.c
             ggml-quants.h
             gguf.cpp)
 

@@ -260,7 +260,14 @@ extern "C" {
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
-        GGML_TYPE_COUNT   = 44,
+        GGML_TYPE_TURBO2_0 = 44,
+        GGML_TYPE_TURBO3_0 = 45,
+        GGML_TYPE_TURBO4_0 = 46,
+        GGML_TYPE_TURBO5_0 = 47,
+        GGML_TYPE_TURBO6_0 = 48,
+        GGML_TYPE_XTQ1_75     = 144,
+        GGML_TYPE_XTQ1_75_N26 = 145, // n=26 codeword, 1.6250 bpw, 52 B / 256 weights
+        GGML_TYPE_COUNT       = 146,
     };
 
     // [TAG_GGML_PREC]
@@ -410,6 +417,7 @@ extern "C" {
         GGML_OP_RWKV_WKV7,
         GGML_OP_SOLVE_TRI,
         GGML_OP_GATED_DELTA_NET,
+        GGML_OP_TURBO_WHT,
         GGML_OP_LIGHTNING_INDEXER,
         GGML_OP_DSV4_HC_COMB,
         GGML_OP_DSV4_HC_PRE,
@@ -2510,6 +2518,14 @@ extern "C" {
             struct ggml_tensor  * state,
             int64_t               K),
         "use ggml_gated_delta_net_ext instead");
+
+    GGML_API struct ggml_tensor * ggml_turbo_wht(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            int                   direction,
+            int                   group_size,
+            struct ggml_tensor  * scale);
+
 
     // DSA lightning indexer
     //
